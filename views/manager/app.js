@@ -58,6 +58,21 @@ async function callApi(method, endpoint, body) {
   return unwrap(result);
 }
 
+/** 手动查询公开版本并在管理页顶部显示结果。 */
+async function checkForUpdate(event) {
+  const button = event.currentTarget;
+  button.disabled = true; // 等待检查完成，避免重复提交。
+  showNotice("正在检查更新…");
+  try {
+    const result = await callApi("POST", "updates/check", {});
+    showNotice(result.message, result.failed ? "error" : "success");
+  } catch (error) {
+    showNotice(error.message || "检查更新失败。", "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 /** 将文本安全插入 HTML 表格，避免配置内容变成页面标记。 */
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>'"]/g, (character) => ({
@@ -557,9 +572,10 @@ function moveTabFocus(event) {
   document.querySelector(`#${next}-tab`).focus();
 }
 
-/** 绑定指令、定时任务和直接试推的页面操作。 */
+/** 绑定指令、定时推送和手动检查更新。 */
 function bindEvents() {
   document.querySelector("#refresh").addEventListener("click", () => refreshState());
+  document.querySelector("#check-update").addEventListener("click", checkForUpdate); // 点击后才连接版本来源。
   document.querySelector("#commands-tab").addEventListener("click", () => switchTab("commands"));
   document.querySelector("#jobs-tab").addEventListener("click", () => switchTab("jobs"));
   document.querySelector(".tabs").addEventListener("keydown", moveTabFocus);

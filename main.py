@@ -25,11 +25,11 @@ from .state import (
     OUTPUT_LIMIT, Record, StateStore, UserError, as_object, existing_record, read_bool, read_job_name,
     read_param, read_source, read_text, read_trigger, read_umo, read_umos, record_id,
 )
+from .updates import PLUGIN_NAME, check_update
 
-PLUGIN_NAME = "astrbot_plugin_nexus_orchestrator"
 HANDLER_PRIORITY = -1_000_000  # 常规监听器执行后再考虑接手。
 FORM_LIMIT = 256 * 1024  # 限制单个管理表单的大小。
-DASHBOARD_COOKIE = "astrbot_dashboard_jwt"  # AstrBot 4.29.4 的 Dashboard 登录 Cookie。
+DASHBOARD_COOKIE = "astrbot_dashboard_jwt"  # AstrBot Dashboard 登录 Cookie。
 MATCH_KEY = f"{PLUGIN_NAME}:match"  # 缓存本条消息解析出的触发词和参数。
 REPLIED_KEY = f"{PLUGIN_NAME}:replied"  # 记录同一会话的主动发送。
 T = TypeVar("T")
@@ -112,9 +112,11 @@ class ConfiguredCommandFilter(CommandFilter):
 class NexusOrchestrator(Star):
     """连接 AstrBot 的聊天事件、原生管理页与 Cron 调度。"""
 
-    # 业务配置存放在插件数据目录，保留 config 参数以兼容旧版安装。
+    # 指令和任务独立存储，AstrBot 原生配置用于手动检查更新。
     def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
         super().__init__(context)
+        self.config = config
+        self.update_slot = asyncio.Lock()  # 管理页和配置弹窗共用检查状态。
         self.store = StateStore(StarTools.get_data_dir(PLUGIN_NAME) / "state.json")
         self.engine = CommandEngine(context)
         self.scheduler = CronScheduler(context, self.store, self.engine)  # 按任务配置的 Cron 调度。
@@ -122,7 +124,7 @@ class NexusOrchestrator(Star):
         self.chat_handlers: dict[tuple[str, str], StarHandlerMetadata] = {}  # 记录本实例注册的业务指令。
         self.ready = False
 
-    # 加载配置后恢复任务，并注册聊天指令和管理页接口。
+    # 恢复指令和任务，处理配置弹窗提交的一次性更新检查。
     async def initialize(self) -> None:
         self.store.load()
         try:
@@ -133,6 +135,9 @@ class NexusOrchestrator(Star):
             )
             self.ready = True
             self._sync_chat_commands()
+            self._show_update_result()
+            if self.config is not None and self.config.get("check_update") is True:
+                await self._check_for_update(reset_switch=True)  # AstrBot 保存原生配置时会重载插件。
         except Exception:
             await self.terminate()
             raise
@@ -300,6 +305,7 @@ class NexusOrchestrator(Star):
             ("jobs", "delete"): self._delete_job,
             ("jobs", "toggle"): self._toggle_job,
             ("sessions", "test"): self._test_sessions,  # 按表单填写的目标列表试推。
+            ("updates", "check"): self._check_update_action,  # 管理页按钮需要 Dashboard 管理员身份。
         }
         handler = operations.get((resource, action))
         if handler is None:
@@ -322,6 +328,48 @@ class NexusOrchestrator(Star):
         except Exception as error:
             logger.warning(f"自定义指令管理操作失败（{type(error).__name__}）")
             return error_response("操作失败，请检查插件状态或数据目录。", status_code=500)
+
+    # 将最近一次检查的结果写入 AstrBot 配置弹窗的说明文字。
+    def _show_update_result(self) -> None:
+        if self.config is None or not self.config.schema:
+            return
+        item = self.config.schema.get("check_update")
+        last_result = self.config.get("last_update_check")
+        if item is not None and isinstance(last_result, str) and last_result:
+            hint = item["hint"].rsplit("\n", 1)[-1]  # 保留原始操作提示，把结果放在前面。
+            item["hint"] = f"上次检查：{last_result}\n{hint}"
+
+    # 只在管理员发起检查时查询，并保存弹窗可见的结果。
+    async def _check_for_update(self, *, reset_switch: bool = False) -> Record:
+        if self.update_slot.locked():
+            raise UserError("正在检查更新，请稍后重试。")
+        async with self.update_slot:
+            failed = False
+            try:
+                metadata = self.context.get_registered_star(PLUGIN_NAME)
+                if metadata is None or not isinstance(metadata.version, str):
+                    raise UserError("无法读取已安装插件的版本。")
+                message = await check_update(metadata.version)
+            except UserError as error:
+                message, failed = str(error), True
+            except Exception as error:
+                logger.warning(f"自定义指令检查更新失败（{type(error).__name__}）")
+                message, failed = "检查更新失败，请查看插件日志。", True  # 查询异常不影响插件重载。
+
+            if self.config is not None:
+                values = {"last_update_check": message}
+                if reset_switch:
+                    values["check_update"] = False  # 本次保存只触发一次，下次普通加载不查更新。
+                try:
+                    self.config.save_config(values)  # 一次写入两个设置，避免后台写入跨越插件重载。
+                except OSError as error:
+                    logger.warning(f"自定义指令更新检查结果保存失败（{type(error).__name__}）")
+                self._show_update_result()
+            return {"message": message, "failed": failed}
+
+    # 管理页通过现有生命周期跟踪接口发起一次更新检查。
+    async def _check_update_action(self, _form: Record) -> Record:
+        return await self._run_active(self._check_for_update())
 
     # 保存指令的通用字段和所选执行模式，避免与本插件登记词重复。
     async def _save_command(self, form: Record) -> Record:

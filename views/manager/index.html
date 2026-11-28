@@ -18,9 +18,13 @@
   <main class="workspace">
     <header class="page-header">
       <h1>自定义指令管理</h1>
-      <button id="refresh" type="button" title="刷新列表">
-        <svg class="icon" aria-hidden="true"><use href="#icon-refresh"/></svg>刷新
-      </button>
+      <div class="toolbar-group">
+        <!-- 手动检查与刷新当前配置列表是两个独立操作。 -->
+        <button id="check-update" type="button">检查更新</button>
+        <button id="refresh" type="button" title="刷新列表">
+          <svg class="icon" aria-hidden="true"><use href="#icon-refresh"/></svg>刷新
+        </button>
+      </div>
     </header>
 
     <nav class="tabs" aria-label="管理视图" role="tablist">
@@ -72,7 +76,8 @@
       <header class="dialog-header"><h2 id="command-title">新建指令</h2></header>
       <div class="dialog-body">
         <div class="fields">
-          <label>触发词<input name="trigger" placeholder="天气 或 !天气" maxlength="32" required autofocus></label>
+          <!-- 触发词示例包含用户自行配置的前缀。 -->
+          <label>触发词<input name="trigger" placeholder="/ping 或 !ping" maxlength="32" required autofocus></label>
           <label>聊天权限
             <select name="access"><option value="admin">仅 AstrBot 聊天管理员</option><option value="everyone">允许所有聊天用户</option></select>
           </label>
@@ -138,7 +143,8 @@
 
         <fieldset id="python-fields" class="mode-fields" hidden disabled>
           <legend class="sr-only">本地 Python 配置</legend>
-          <label>Python 源码<textarea name="source" rows="8" maxlength="32768" placeholder='bot_Print_Text("哇哦" + param)' spellcheck="false" required></textarea></label>
+          <!-- 用最短的文本回复举例，参数为可选。 -->
+          <label>Python 源码<textarea name="source" rows="8" maxlength="32768" placeholder='bot_Print_Text("Pong!")' spellcheck="false" required></textarea></label>
           <!-- 参数和三个输出函数均以字符串为输入。 -->
           <p class="hint"><code>param</code> 是指令后的文本。<code>bot_Print_Text(text)</code> 回复文本，<code>bot_Print_image(url)</code> 发送图片，<code>bot_Print_files(url)</code> 发送附件。媒体使用 HTTP(S) 地址，附件需平台支持。</p>
         </fieldset>

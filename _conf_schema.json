@@ -1,0 +1,14 @@
+{
+  "check_update": {
+    "type": "bool",
+    "description": "检查更新",
+    "hint": "开启并保存后检查一次，重新打开配置可查看结果。",
+    "default": false
+  },
+  "last_update_check": {
+    "type": "string",
+    "description": "保存上次手动检查更新的结果，供配置弹窗展示。",
+    "default": "",
+    "invisible": true
+  }
+}
