@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from io import BytesIO
 import json
 import mimetypes
 import os
@@ -20,6 +21,7 @@ from astrbot.api.message_components import File, Image
 from astrbot.api.star import Context
 from astrbot.core.utils.astrbot_path import get_astrbot_site_packages_path
 from astrbot.core.utils.media_utils import detect_image_mime_type
+from PIL import Image as PillowImage
 from yarl import URL
 
 from .state import OUTPUT_LIMIT, Record, UserError, as_object, read_bool, read_param, read_text
@@ -28,6 +30,8 @@ HTTP_TIMEOUT = 10  # 外部 HTTP 请求的总时限，包含读取响应体。
 HTTP_RESPONSE_LIMIT = 16 * 1024 * 1024  # 成功响应的字节上限，为图片和附件保留空间。
 HTTP_ERROR_LIMIT = 256 * 1024  # 读取和展示原始 HTTP 诊断的上限。
 HTTP_READ_CHUNK = 32 * 1024  # 按块读取原始响应，限制单次读取量。
+NEWS_IMAGE_MIRROR = URL("https://api.elysiayanyu.top/v2/60s?encoding=image-proxy")  # 已知会截断图片的公开早报镜像地址。
+NEWS_IMAGE_ORIGIN = URL("https://60s.viki.moe/v2/60s?encoding=image-proxy")  # 镜像图片读取失败时尝试的官方来源。
 MODEL_TIMEOUT = 30  # 单次模型生成的时限。
 MODEL_INPUT_LIMIT = 6000  # 送给模型的 API 响应字符上限。
 SCRIPT_TIMEOUT = 120  # 本地 Python 的固定兜底时限，管理页无需配置。
@@ -52,6 +56,10 @@ CHILD_ENV = frozenset({
     "PATH", "SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR",
     "LANG", "LC_ALL", "LC_CTYPE", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
 })  # 保留现有 Python 环境所需变量，不直接复制服务凭据。
+
+
+class InvalidPngResponse(UserError):
+    """区分损坏的 PNG 响应和其他请求失败。"""
 
 
 @dataclass(frozen=True)
@@ -347,21 +355,26 @@ async def read_http_body(response: aiohttp.ClientResponse, *, success: bool) -> 
     return bytes(content), False
 
 
-# 根据响应类型和文件信息选择文本、图片或附件，保留二进制原始字节。
+# 根据实际响应选择文本、图片或附件，发送前检查 PNG 数据块的完整性。
 def read_api_response(response: aiohttp.ClientResponse, data: bytes) -> ExecutionResult:
     if not data:
         return ExecutionResult()
     disposition = response.content_disposition
     filename = (disposition.filename or "") if disposition else ""
     mime_type = response.content_type.lower()
-    if mime_type in GENERIC_MIME_TYPES:
-        # 通用二进制可能是图片。复用 AstrBot 的文件头识别，保留原始字节。
-        mime_type = (
-            detect_image_mime_type(data, default_mime_type=None)
-            or mimetypes.guess_type(filename, strict=False)[0]
-            or mime_type
-        )
+    if mime_type.startswith("image/") or mime_type in GENERIC_MIME_TYPES:
+        detected = detect_image_mime_type(data, default_mime_type=None)  # 图片格式以实际文件头为准。
+        if detected:
+            mime_type = detected
+        elif mime_type in GENERIC_MIME_TYPES:
+            mime_type = mimetypes.guess_type(filename, strict=False)[0] or mime_type
     if mime_type.startswith("image/"):
+        if mime_type == "image/png":
+            try:
+                with PillowImage.open(BytesIO(data), formats=("PNG",)) as image:
+                    image.verify()  # 使用 AstrBot 已带的 Pillow 检查数据块完整性，保留原始图片字节。
+            except (OSError, SyntaxError, ValueError) as error:
+                raise InvalidPngResponse(f"PNG 响应损坏：{exception_text(error)}") from error
         return ExecutionResult(media=ResponseMedia(data, mime_type, filename))
     if not disposition or disposition.type != "attachment":
         if mime_type.startswith("text/") or mime_type in TEXT_MIME_TYPES or mime_type.endswith(("+json", "+xml")):
@@ -460,32 +473,52 @@ class CommandEngine:
             detail = str(error) if isinstance(error, UserError) else exception_text(error)
             raise UserError(limit_text(redact(detail, secrets), HTTP_ERROR_LIMIT)) from None
 
-    # 单次请求读取原始字节，非成功状态保留状态行和接口原始错误正文。
+    # 读取 API 响应，仅对已知的公开早报镜像提供损坏图片兜底。
     async def _request(
         self, method: str, url: URL, headers: dict[str, str], body: Any,
     ) -> ExecutionResult:
-        if not any(name.lower() == "accept-encoding" for name in headers):
-            headers = {**headers, "Accept-Encoding": "identity"}  # 默认不请求压缩，保留显式配置的请求头。
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=HTTP_TIMEOUT),
-            cookie_jar=aiohttp.DummyCookieJar(),
-            auto_decompress=False,  # 先读取原始文件头，再根据实际内容决定是否解压。
-            trust_env=False,  # 不使用环境变量指定的代理或认证信息。
-        ) as client:
-            async with client.request(
-                method, url, headers=headers, json=body, allow_redirects=False,
-            ) as response:
-                success = 200 <= response.status < 300
-                content, truncated = await read_http_body(response, success=success)
-                if not success:
-                    status = f"HTTP {response.status}"
-                    if response.reason:
-                        status += f" {response.reason}"
-                    text = decode_text(content, response.charset)
-                    if truncated:
-                        text += "\n…"
-                    raise UserError(f"{status}\n{text}" if text else status)
-                return read_api_response(response, content)
+        use_news_fallback = (
+            method == "GET" and url == NEWS_IMAGE_MIRROR and not headers and body is None
+        )  # 只匹配公开图片请求。
+        async with (
+            asyncio.timeout(HTTP_TIMEOUT),  # 原始请求和备用请求共用同一个时限。
+            aiohttp.ClientSession(
+                headers={"Accept-Encoding": "identity"},  # 默认不请求压缩，单次请求仍可覆盖此值。
+                cookie_jar=aiohttp.DummyCookieJar(),
+                auto_decompress=False,  # 先读取原始文件头，再根据实际内容决定是否解压。
+                trust_env=False,  # 不使用环境变量指定的代理或认证信息。
+            ) as client,
+        ):
+            try:
+                return await self._request_once(client, method, url, headers, body)
+            except (InvalidPngResponse, aiohttp.ClientPayloadError) as error:
+                if not use_news_fallback:
+                    raise
+                logger.warning(f"60 秒早报镜像图片读取失败，尝试官方源。{error}")
+                fallback = await self._request_once(client, "GET", NEWS_IMAGE_ORIGIN, {}, None)  # 备用请求只使用默认请求头。
+                if fallback.media is None or not fallback.media.is_image:
+                    raise UserError("60 秒早报官方源未返回图片。")
+                return fallback
+
+    # 执行一次 HTTP 请求，非成功状态保留状态行和原始错误正文。
+    @staticmethod
+    async def _request_once(
+        client: aiohttp.ClientSession, method: str, url: URL, headers: dict[str, str], body: Any,
+    ) -> ExecutionResult:
+        async with client.request(
+            method, url, headers=headers, json=body, allow_redirects=False,
+        ) as response:
+            success = 200 <= response.status < 300
+            content, truncated = await read_http_body(response, success=success)
+            if not success:
+                status = f"HTTP {response.status}"
+                if response.reason:
+                    status += f" {response.reason}"
+                text = decode_text(content, response.charset)
+                if truncated:
+                    text += "\n…"
+                raise UserError(f"{status}\n{text}" if text else status)
+            return read_api_response(response, content)
 
     # 只允许使用 AstrBot 已加载的聊天 Provider。
     async def _provider_id(self, options: Record, umo: str) -> str:
