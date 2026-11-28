@@ -1,8 +1,10 @@
 name: astrbot_plugin_nexus_orchestrator # 同时用作管理接口前缀与插件数据目录名。
 display_name: 自定义指令与推送 # AstrBot 插件列表中的名称。
-short_desc: 自定义聊天指令，支持 HTTP API、本地 Python 和 Cron 定时推送。 # 用于插件市场卡片。
+short_desc: 自定义聊天指令，支持 HTTP API、本地 Python 和 定时推送。 # 用于插件市场卡片。
 desc: >- # 用于插件市场详情。
-  在独立管理页配置带参聊天指令。可调用 HTTP API 并选用 AstrBot 已配置的模型总结响应，也可运行管理员编写的本地 Python。
+  支持自定义配置指令，可实现一言，每日60s，获取每日番剧，运行自定义程序等指令
+  允许自定义的指令内容按周期推送到指定会话，可设计定时任务。
+  提供独立管理页配置聊天指令。可调用 HTTP API 并选用 AstrBot 已配置的模型总结响应，也可运行管理员编写的本地 Python。
   支持文本、图片和附件输出，以及按 Cron 向多个会话推送。媒体投递取决于目标适配器和账号权限。
 version: 0.1.3 # 市场发布准备版本，使用语义化版本号。
 author: XuanYuan # 插件市场显示的作者名称。
