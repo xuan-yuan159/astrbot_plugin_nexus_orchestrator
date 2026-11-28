@@ -20,7 +20,7 @@ from astrbot.core.star.star import star_map
 from astrbot.core.star.star_handler import EventType, StarHandlerMetadata, star_handlers_registry
 
 from .engine import CommandEngine, ExecutionResult, limit_text, validate_api
-from .scheduler import SEND_TIMEOUT, TIMEZONE_NAME, CronScheduler, send_to_sessions
+from .scheduler import TIMEZONE_NAME, CronScheduler, send_result, send_to_sessions
 from .state import (
     OUTPUT_LIMIT, Record, StateStore, UserError, as_object, existing_record, read_bool, read_job_name,
     read_param, read_source, read_text, read_trigger, read_umo, read_umos, record_id,
@@ -35,7 +35,7 @@ REPLIED_KEY = f"{PLUGIN_NAME}:replied"  # 记录同一会话的主动发送。
 T = TypeVar("T")
 
 
-# 从原始消息链取文本，保留 AstrBot 唤醒阶段可能删掉的前缀字符。
+# 从原始消息链取文本，保留唤醒前缀并兼容 QQ 官方私聊的占位提及。
 def split_message(event: AstrMessageEvent) -> tuple[str, str] | None:
     bot_id = str(event.get_self_id() or "")
     if bot_id and str(event.get_sender_id()) == bot_id:
@@ -49,8 +49,8 @@ def split_message(event: AstrMessageEvent) -> tuple[str, str] | None:
             target_id = str(segment.qq)
             if bot_id and target_id == bot_id:
                 continue  # 消息开头提及机器人时，继续读取正文。
-            if target_id == "qq_official" and event.get_platform_name() == "qq_official":
-                continue  # QQ 官方适配器的占位 @ 可能与 self_id 不同。
+            if target_id == "qq_official" and event.get_platform_name() in ("qq_official", "qq_official_webhook"):
+                continue  # 两种 QQ 官方适配器共用消息解析器，私聊占位 @ 可能与 self_id 不同。
         return None  # 其他非文本段不参与指令匹配。
     words = "".join(parts).split(maxsplit=1)
     if not words:
@@ -231,13 +231,17 @@ class NexusOrchestrator(Star):
         if not self.ready:
             return
         # 已是最后一个处理器，正常返回可让 AstrBot 写入 handler_end。
+        source = f"聊天回复[{event.get_platform_name()}]"
         try:
-            with result.message_chain() as chain:
-                async with asyncio.timeout(SEND_TIMEOUT):
-                    await self._run_active(event.send(chain))  # 适配器完成读取后才回收临时附件。
-        except Exception as error:
-            logger.warning(f"自定义指令聊天回复失败（{type(error).__name__}）")
-            event.trace.record("nexus_send_error", kind="response", status="error", error_type=type(error).__name__)
+            await self._run_active(send_result(result, event.send, source=source))
+        except UserError as error:
+            event.trace.record("nexus_send_error", kind="response", status="error", message=str(error))
+            if result.media is not None and self.ready:
+                try:
+                    diagnostic = ExecutionResult(text=str(error))  # 图片发不出时尝试在同一会话反馈错误。
+                    await self._run_active(send_result(diagnostic, event.send, source=source))
+                except UserError:
+                    pass  # 共用发送入口已记录异常，避免反复发送错误提示。
 
     # 仅接受 Dashboard 管理员的登录凭据，排除 API Key 和页面资源令牌。
     def _web_denial(self) -> tuple[str, int] | None:
@@ -445,9 +449,16 @@ class NexusOrchestrator(Star):
         self.scheduler.sync()
         return {"enabled": enabled}
 
-    # 给表单内的全部目标发送固定测试文本，汇总平台提交结果。
+    # 试推选中的指令结果，未选择指令时发送固定文本验证会话连通性。
     async def _test_sessions(self, form: Record) -> Record:
         umos = read_umos(form.get("umos", [form.get("umo", "")]))
-        result = ExecutionResult(text="AstrBot 自定义指令插件推送测试。")
+        command_id = form.get("command_id", "")
+        if command_id:
+            command = existing_record(self.store.snapshot()["commands"], command_id, "关联指令")
+            result = await self._run_active(self.engine.execute(command, form.get("param", ""), umos[0]))  # 模型跟随首个目标会话。
+            if result.empty:
+                raise UserError("指令没有可发送的输出。")
+        else:
+            result = ExecutionResult(text="AstrBot 自定义指令插件推送测试。")
         status, message = await self._run_active(send_to_sessions(self.context, umos, result))
         return {"delivery_status": status, "message": message}  # 区分投递结果和 Dashboard 接口状态。

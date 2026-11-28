@@ -433,10 +433,11 @@ async function submitPreview(event) {
   });
 }
 
-/** 切换关联指令时同步参数是否必填。 */
+/** 按关联指令同步参数约束和试推按钮的操作名称。 */
 function syncJobParam(form) {
   const command = state.commands.find((item) => item.id === form.elements.command_id.value);
   form.elements.param.required = Boolean(command?.param_required);
+  form.querySelector("#send-test").textContent = command ? "试推指令结果" : "发送测试文本"; // 区分执行指令和固定文本测试。
 }
 
 /** 按行提取非空会话标识，供保存和试推共用。 */
@@ -492,11 +493,16 @@ async function toggleRecord(kind, input) {
   }
 }
 
-/** 将固定测试消息提交到表单中的全部目标，并显示汇总状态。 */
+/** 使用当前表单试推指令结果或固定文本，并显示投递状态。 */
 async function testJobSession() {
   const form = document.querySelector("#job-form");
-  await runDialogAction(dialogs.job, "正在发送测试消息…", async () => {
-    const response = await callApi("POST", "sessions/test", { umos: readJobTargets(form) });
+  const commandId = form.elements.command_id.value;
+  await runDialogAction(dialogs.job, commandId ? "正在运行并发送…" : "正在发送测试文本…", async () => {
+    const response = await callApi("POST", "sessions/test", {
+      command_id: commandId, // 选中指令时执行同一套定时推送逻辑。
+      param: form.elements.param.value,
+      umos: readJobTargets(form),
+    });
     const tones = { submitted: "success", partial: "partial", error: "error" };
     showDialogStatus(dialogs.job, response.message, tones[response.delivery_status]);
   });

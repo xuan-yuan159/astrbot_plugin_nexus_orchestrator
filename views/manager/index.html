@@ -183,7 +183,8 @@
           <!-- 每行独立填写一个目标，编辑时回显所有已保存的会话。 -->
           <label>目标会话<textarea name="umos" rows="4" placeholder="test-qq:GroupMessage:123456789" aria-describedby="job-target-hint" spellcheck="false" required></textarea></label>
           <p id="job-target-hint" class="hint">每行填写一个完整会话标识（UMO）。</p>
-          <button id="send-test" type="button">发送测试消息</button>
+          <!-- 未选择关联指令时，仅试发固定文本。 -->
+          <button id="send-test" type="button">发送测试文本</button>
         </div>
         <label class="check"><input type="checkbox" name="enabled">启用任务</label>
       </div>

@@ -1,7 +1,7 @@
 name: astrbot_plugin_nexus_orchestrator # 同时用作管理接口前缀与插件数据目录名。
 display_name: 自定义指令与推送 # AstrBot 插件列表中的名称。
 desc: 自定义聊天触发词，执行 API 或本地 Python，并定时向指定会话推送结果。
-version: v0.1.1 # 修复早报图片截断，便于确认部署已更新。
+version: v0.1.2 # 修复通用媒体投递和指令试推。
 author: LearningNotes
 repo: https://github.com/xuan-yuan159/astrbot_plugin_nexus_orchestrator # AstrBot 使用的插件仓库地址。
 astrbot_version: ">=4.29.4,<5" # 插件视图与事件管线以 4.29.4 为接入基线。

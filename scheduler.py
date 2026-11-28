@@ -1,8 +1,11 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone, tzinfo
+from functools import partial
+from pathlib import Path
 import re
-from typing import Any
+from traceback import extract_tb
+from typing import Any, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -10,6 +13,7 @@ from apscheduler.triggers.base import BaseTrigger
 from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
 from astrbot.api import logger
+from astrbot.api.event import MessageChain
 from astrbot.api.star import Context
 
 from .engine import CommandEngine, ExecutionResult
@@ -17,12 +21,13 @@ from .state import Record, StateStore, UserError, read_text
 
 TIMEZONE_NAME = "Asia/Shanghai"  # 定时任务统一按上海时区计算。
 MISFIRE_GRACE = 30  # 仅容忍在线事件循环短暂延迟。
-SEND_TIMEOUT = 15  # 适配器主动发送的等待时限。
+SEND_TIMEOUT = 15  # 文本和文件附件的发送等待时限。
 CRON_LIMIT = 256  # 与任务表单的 Cron 输入长度一致。
 MONTH_NAMES = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")  # 月份缩写对应 1–12。
 WEEKDAY_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")  # 按常见 crontab 的星期顺序排列。
 CRON_NAME = re.compile(r"(?<![a-z0-9])[a-z]{3}(?![a-z0-9])")  # 只替换完整的英文月份或星期缩写。
 CRON_PART = re.compile(r"(?:(\*)|([0-9]+)(?:-([0-9]+))?)(?:/([0-9]+))?")  # 每个逗号分隔项可用通配符、数值、范围和步长。
+T = TypeVar("T")
 
 
 # 优先使用 IANA 时区，在未提供系统时区数据的环境使用当前上海偏移量。
@@ -79,18 +84,44 @@ def build_cron_trigger(expression: str, zone: tzinfo) -> BaseTrigger:
     return CronTrigger(day=month_day, day_of_week=weekdays, **timing)
 
 
-# 发送文本或媒体并区分目标实例不存在、超时和适配器错误。
-async def send_to_session(context: Context, umo: str, result: ExecutionResult) -> None:
+# 聊天和主动推送共用媒体发送路径，图片由适配器控制上传与发送时限。
+async def send_result(
+    result: ExecutionResult, send: Callable[[MessageChain], Awaitable[T]], *, source: str,
+) -> T:
+    media = result.media
+    is_image = media is not None and media.is_image
+    deadline = asyncio.timeout(None if is_image else SEND_TIMEOUT)  # 图片上传及后续消息请求各有适配器的超时与重试。
     try:
         with result.message_chain() as chain:
-            found = await asyncio.wait_for(
-                context.send_message(umo, chain), timeout=SEND_TIMEOUT,  # 主动发送完成后再清理本地媒体。
-            )
-    except TimeoutError:
-        raise UserError("等待平台主动发送超时。") from None
+            async with deadline:
+                return await send(chain)  # 适配器返回后才退出文件上下文，停用任务仍可取消发送。
     except Exception as error:
-        logger.warning(f"自定义指令主动发送失败（{type(error).__name__}）")
-        raise UserError("平台主动发送失败，请检查机器人与会话。") from None
+        detail = type(error).__name__
+        for field in ("status", "status_code", "retcode", "errno"):
+            code = getattr(error, field, None)
+            if type(code) is int:
+                detail += f"，{field}={code}"  # 只记录结构化错误码，避免输出凭据或图片数据。
+        if deadline.expired():
+            detail += f"，发送上限 {SEND_TIMEOUT} 秒"  # 只在插件自身的总时限触发时标注。
+        kind = "图片" if is_image else "附件" if media is not None else "文本"
+        message = f"{kind}发送失败（{detail}）"
+        cause = error.__cause__ or error  # 超时关联的取消异常可定位发送阶段。
+        frames = extract_tb(cause.__traceback__)
+        locations = [f"{Path(frame.filename).name}:{frame.lineno} {frame.name}" for frame in frames]
+        if len(locations) > 8:
+            locations = [*locations[:4], "…", *locations[-4:]]  # 保留适配器入口及底层报错位置。
+        location = " -> ".join(locations)
+        size = f"，{len(media.data)} 字节" if media is not None else ""
+        logger.warning(f"自定义指令{source}{size}：{message}。{location}")
+        raise UserError(message) from None
+
+
+# 用 AstrBot 的会话路由主动发送，单独报告找不到适配器的情况。
+async def send_to_session(context: Context, umo: str, result: ExecutionResult) -> None:
+    platform_id = umo.partition(":")[0]
+    found = await send_result(
+        result, partial(context.send_message, umo), source=f"主动推送[{platform_id}]",
+    )
     if not found:
         raise UserError("未找到对应的平台实例，请检查完整会话标识。")
 
