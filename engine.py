@@ -25,13 +25,18 @@ from yarl import URL
 from .state import OUTPUT_LIMIT, Record, UserError, as_object, read_bool, read_param, read_text
 
 HTTP_TIMEOUT = 10  # 外部 HTTP 请求的总时限，包含读取响应体。
+HTTP_URL_LIMIT = 2048  # 表单地址和脚本媒体地址的最大长度。
+HTTP_REDIRECT_LIMIT = 5  # 一次请求最多跟随的跳转次数。
+HTTP_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})  # 支持常见的 HTTP 跳转状态。
 HTTP_RESPONSE_LIMIT = 16 * 1024 * 1024  # 成功响应的字节上限，为图片和附件保留空间。
 HTTP_ERROR_LIMIT = 256 * 1024  # 读取和展示原始 HTTP 诊断的上限。
 HTTP_READ_CHUNK = 32 * 1024  # 按块读取原始响应，限制单次读取量。
 MODEL_TIMEOUT = 30  # 单次模型生成的时限。
 MODEL_INPUT_LIMIT = 6000  # 送给模型的 API 响应字符上限。
 SCRIPT_TIMEOUT = 120  # 本地 Python 的固定兜底时限，管理页无需配置。
-RUNNER_REPLY_LIMIT = 32 * 1024  # 子进程结果及诊断文本的读取上限。
+SCRIPT_MEDIA_LIMIT = 4  # 单次脚本输出的图片和附件总数上限。
+RUNNER_REPLY_LIMIT = 64 * 1024  # 容纳文本、媒体地址和 JSON 转义，媒体字节不经过子进程。
+RUNNER_ERROR_LIMIT = 5440  # 维持原有的 Python 调用栈长度上限。
 GENERIC_MIME_TYPES = frozenset({"application/octet-stream", "binary/octet-stream"})  # 可尝试从内容识别类型。
 TEXT_MIME_TYPES = frozenset({
     "application/json", "application/x-ndjson", "application/xml", "application/javascript",
@@ -46,7 +51,7 @@ TRANSPORT_HEADERS = frozenset({
     "upgrade", "proxy-authorization", "proxy-connection", "expect",
 })
 CREDENTIAL_NAMES = re.compile(
-    r"(?:^|[-_])(?:authorization|cookie|api[-_]?key|token|secret|password|credential)$", re.I,
+    r"(?:^|[-_])(?:authorization|cookie|api[-_]?key|token|secret|password|credential|signature|sig)$", re.I,
 )  # 识别需要脱敏的常见鉴权字段。
 CHILD_ENV = frozenset({
     "PATH", "SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR",
@@ -61,11 +66,12 @@ class ResponseMedia:
     data: bytes
     mime_type: str
     filename: str
+    as_attachment: bool = False  # 脚本可要求把图片格式的文件也作为附件发送。
 
-    # 图片走 AstrBot 的图片组件，其余二进制用文件组件。
+    # 显式选择附件时优先使用文件组件，其余媒体按类型投递。
     @property
     def is_image(self) -> bool:
-        return self.mime_type.startswith("image/")
+        return not self.as_attachment and self.mime_type.startswith("image/")
 
     # 临时文件供模型和消息适配器读取，调用结束后统一清理。
     @contextmanager
@@ -76,30 +82,32 @@ class ResponseMedia:
             yield path
 
 
+OutputPart = str | ResponseMedia  # 单个发送项是文本、一张图片或一个附件。
+
+
 @dataclass(frozen=True)
 class ExecutionResult:
-    """统一携带文本或媒体，单张图片和单个附件也是有效输出。"""
+    """保留文本和媒体的输出顺序，供预览和消息投递使用。"""
 
-    text: str = ""
-    media: ResponseMedia | None = None
+    parts: tuple[OutputPart, ...] = ()  # 空元组表示没有可发送的输出。
 
     # 聊天、试运行和定时任务共用空结果判断。
     @property
     def empty(self) -> bool:
-        return self.media is None and not self.text.strip()
+        return not self.parts
 
-    # 使用 AstrBot 的本地图片组件，适配器发送期间保留文件。
-    @contextmanager
-    def message_chain(self) -> Iterator[MessageChain]:
-        media = self.media
-        if media is None:
-            yield MessageChain().message(self.text)
-            return
-        with media.local_path() as path:
-            if media.is_image:
-                yield MessageChain().file_image(str(path))  # 发送已下载的原始图片字节，保留正确的文件扩展名。
-            else:
-                yield MessageChain(chain=[File(name=media.filename, file=str(path))])
+
+# 为单个输出创建消息链，媒体临时文件保留到适配器返回。
+@contextmanager
+def message_chain(part: OutputPart) -> Iterator[MessageChain]:
+    if isinstance(part, str):
+        yield MessageChain().message(part)
+        return
+    with part.local_path() as path:
+        if part.is_image:
+            yield MessageChain().file_image(str(path))  # 沿用已验证的本地图片投递方式。
+        else:
+            yield MessageChain(chain=[File(name=part.filename, file=str(path))])  # 交给适配器上传本地附件。
 
 
 # 识别常见密钥字段，用于遮蔽 API 回显的值。
@@ -108,9 +116,9 @@ def is_credential_name(name: str) -> bool:
     return name.lower() == "key" or CREDENTIAL_NAMES.search(name) is not None
 
 
-# 检查是否为带主机的 HTTP(S) 地址，保留 URL 自带的查询参数。
-def parse_url(value: Any) -> URL:
-    text = read_text(value, "API 地址", 2048)
+# 检查指令地址和跳转目标是否为带主机的 HTTP(S) 地址。
+def parse_url(value: Any, label: str = "API 地址", *, limit: int | None = HTTP_URL_LIMIT) -> URL:
+    text = read_text(value, label, limit)
     try:
         url = URL(text)
         # 鉴权写在查询参数或请求头，地址不接受 user:password@host。
@@ -287,8 +295,10 @@ def decode_text(data: bytes | bytearray, charset: str | None) -> str:
         return data.decode("utf-8-sig", errors="replace")
 
 
-# 按需解压响应，兼容被误标为 gzip 的原始图片，并限制解压后的体积。
-async def read_http_body(response: aiohttp.ClientResponse, *, success: bool) -> tuple[bytes, bool]:
+# 按需解压响应，保留误标 gzip 的图片，并按本次剩余额度读取。
+async def read_http_body(
+    response: aiohttp.ClientResponse, *, success: bool, response_limit: int,
+) -> tuple[bytes, bool]:
     try:
         chunk = await response.content.readexactly(32)  # 收齐文件头，避免网络分块影响图片识别。
     except asyncio.IncompleteReadError as error:
@@ -316,7 +326,7 @@ async def read_http_body(response: aiohttp.ClientResponse, *, success: bool) -> 
     elif encoding not in ("", "identity"):
         raise aiohttp.ClientPayloadError(f"Unsupported Content-Encoding: {encoding}")
 
-    limit = HTTP_RESPONSE_LIMIT if success else HTTP_ERROR_LIMIT  # 错误正文单独限长。
+    limit = response_limit if success else HTTP_ERROR_LIMIT  # 错误正文单独限长。
     content = bytearray()
     while chunk:
         if decoder is not None and decoder.eof:
@@ -332,7 +342,7 @@ async def read_http_body(response: aiohttp.ClientResponse, *, success: bool) -> 
         data = decoder.decompress(chunk, remaining + 1) if decoder is not None else chunk
         if len(data) > remaining:
             if success:
-                raise UserError(f"API 响应超过 {HTTP_RESPONSE_LIMIT // (1024 * 1024)} MiB。")
+                raise UserError(f"响应合计超过单次指令的 {HTTP_RESPONSE_LIMIT // (1024 * 1024)} MiB 上限。")
             content.extend(data[:remaining])  # 超长错误正文保留已读取部分。
             return bytes(content), True
         content.extend(data)
@@ -346,24 +356,28 @@ async def read_http_body(response: aiohttp.ClientResponse, *, success: bool) -> 
     return bytes(content), False
 
 
-# 根据响应类型和文件信息选择文本、图片或附件，保留二进制原始字节。
-def read_api_response(response: aiohttp.ClientResponse, data: bytes) -> ExecutionResult:
+# 解析最终响应，脚本可以指定把完整正文作为图片或文件发送。
+def read_api_response(
+    response: aiohttp.ClientResponse, data: bytes, *, media_kind: str | None,
+) -> OutputPart:
     if not data:
-        return ExecutionResult()
+        if media_kind:
+            raise UserError("下载响应为空。")
+        return ""
     disposition = response.content_disposition
     filename = (disposition.filename or "") if disposition else ""
     mime_type = response.content_type.lower()
-    if mime_type in GENERIC_MIME_TYPES:
-        mime_type = (
-            detect_image_mime_type(data, default_mime_type=None)  # 从文件头识别通用二进制类型的图片。
-            or mimetypes.guess_type(filename, strict=False)[0]
-            or mime_type
-        )
-    if mime_type.startswith("image/"):
-        return ExecutionResult(media=ResponseMedia(data, mime_type, filename))
-    if not disposition or disposition.type != "attachment":
+    if media_kind == "image" or mime_type in GENERIC_MIME_TYPES:
+        detected_type = detect_image_mime_type(data, default_mime_type=None)
+        if detected_type:
+            mime_type = detected_type  # 从文件头识别通用二进制或被误标类型的图片。
+        elif mime_type in GENERIC_MIME_TYPES:
+            mime_type = mimetypes.guess_type(filename, strict=False)[0] or mime_type
+    if media_kind == "image" and not mime_type.startswith("image/"):
+        raise UserError(f"下载响应不是图片（{mime_type}）。")
+    if not media_kind and not mime_type.startswith("image/") and (not disposition or disposition.type != "attachment"):
         if mime_type.startswith("text/") or mime_type in TEXT_MIME_TYPES or mime_type.endswith(("+json", "+xml")):
-            return ExecutionResult(text=decode_text(data, response.charset))
+            return decode_text(data, response.charset)
         if mime_type in GENERIC_MIME_TYPES and not response.headers.get("Content-Type"):
             try:
                 text = data.decode("utf-8-sig")
@@ -371,8 +385,10 @@ def read_api_response(response: aiohttp.ClientResponse, data: bytes) -> Executio
                 pass
             else:
                 if not BINARY_CONTROL_CHARS.search(text):  # 未声明类型的 UTF-8 文本可直接回复。
-                    return ExecutionResult(text=text)
-    return ExecutionResult(media=ResponseMedia(data, mime_type, filename))
+                    return text
+    if not filename and media_kind == "file":
+        filename = response.url.path.rsplit("/", 1)[-1]  # 没有下载文件名时采用最终链接的文件名。
+    return ResponseMedia(data, mime_type, filename, as_attachment=media_kind == "file")
 
 
 class CommandEngine:
@@ -397,16 +413,15 @@ class CommandEngine:
                 continue
         return [{"id": provider_id, "label": label} for provider_id, label in sorted(values.items())]
 
-    # 执行前校验参数，Python 的等待队列不会占用多个 API 名额。
+    # 执行前校验参数，文本上限和媒体处理适用于所有运行入口。
     async def execute(self, command: Record, value: Any, umo: str = "") -> ExecutionResult:
         param = read_param(value, command)
         if command["mode"] == "python":
             async with self.script_slot, self.slots:
-                result = ExecutionResult(text=await self._python(command["source"], param))
+                return await self._python(command["source"], param)  # 脚本输出已按总字符数限长。
         else:
             async with self.slots:
-                result = await self._api(command["api"], param, umo)
-        return replace(result, text=limit_text(result.text, OUTPUT_LIMIT))  # 字符上限只用于文本回复。
+                return await self._api(command["api"], param, umo)
 
     # 合并查询参数，按实际响应类型回复或调用模型，并保留原始错误。
     async def _api(self, options: Record, param: str, umo: str) -> ExecutionResult:
@@ -431,59 +446,81 @@ class CommandEngine:
             body = render_json(options["body"], param)
             llm = options["llm"]
             provider_id = await self._provider_id(llm, umo) if llm["enabled"] else ""  # 在可能有副作用的请求前检查模型配置。
-            result = await self._request(options["method"], url, headers, body)
-            media = result.media
-            if media is not None:
-                name = response_filename(redact(media.filename, secrets), media.mime_type)
-                media = replace(media, filename=name)
-                if not provider_id or not media.is_image:
-                    return ExecutionResult(media=media)  # 任意二进制可作为附件，模型仅接收文本和图片。
-                text = "请查看 API 返回的图片。"
+            part = await self._request(options["method"], url, headers, body, secrets)
+            if isinstance(part, ResponseMedia):
+                if not provider_id or not part.is_image:
+                    return ExecutionResult((part,))  # 非图片二进制作为附件发送。
+                with part.local_path() as path:
+                    text = await self._summarize(
+                        provider_id, "请查看 API 返回的图片。", llm["prompt"], image_path=path,
+                    )  # 模型读取下载后的图片，无需访问接口地址。
             else:
-                text = redact(result.text, secrets)  # 文本和 JSON 均保留原响应正文，只遮蔽已识别的密钥。
+                text = redact(part, secrets)  # 文本和 JSON 保留最终响应的正文。
                 if not text.strip():
                     raise UserError("API 未返回可显示的内容。")
                 if not provider_id:
-                    return ExecutionResult(text=text)
-
-            if media is None:
-                summary = await self._summarize(provider_id, text, llm["prompt"])
-            else:
-                # 模型读取同一份已下载的图片，不重发原接口请求或传递鉴权地址。
-                with media.local_path() as path:
-                    summary = await self._summarize(provider_id, text, llm["prompt"], image_path=path)
-            return ExecutionResult(text=redact(summary, secrets))
+                    return ExecutionResult((limit_text(text, OUTPUT_LIMIT),))
+                text = await self._summarize(provider_id, text, llm["prompt"])
+            return ExecutionResult((limit_text(redact(text, secrets), OUTPUT_LIMIT),))
         except Exception as error:
             # 聊天、试运行和任务记录都读取 UserError 的文本，不改写底层诊断。
             detail = str(error) if isinstance(error, UserError) else exception_text(error)
             raise UserError(limit_text(redact(detail, secrets), HTTP_ERROR_LIMIT)) from None
 
-    # 单次请求读取原始字节，非成功状态保留状态行和接口原始错误正文。
+    # 跟随 Location 获取最终响应，所有跳转共用请求时限。
     async def _request(
-        self, method: str, url: URL, headers: dict[str, str], body: Any,
-    ) -> ExecutionResult:
-        if not any(name.lower() == "accept-encoding" for name in headers):
-            headers = {**headers, "Accept-Encoding": "identity"}  # 默认不请求压缩，保留显式配置的请求头。
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=HTTP_TIMEOUT),
-            cookie_jar=aiohttp.DummyCookieJar(),
-            auto_decompress=False,  # 先读取原始文件头，再根据实际内容决定是否解压。
-            trust_env=False,  # 不使用环境变量指定的代理或认证信息。
-        ) as client:
-            async with client.request(
-                method, url, headers=headers, json=body, allow_redirects=False,
-            ) as response:
-                success = 200 <= response.status < 300
-                content, truncated = await read_http_body(response, success=success)
-                if not success:
-                    status = f"HTTP {response.status}"
-                    if response.reason:
-                        status += f" {response.reason}"
-                    text = decode_text(content, response.charset)
-                    if truncated:
-                        text += "\n…"
-                    raise UserError(f"{status}\n{text}" if text else status)
-                return read_api_response(response, content)
+        self, method: str, url: URL, headers: dict[str, str], body: Any, secrets: set[str], *,
+        media_kind: str | None = None, response_limit: int = HTTP_RESPONSE_LIMIT,
+    ) -> OutputPart:
+        async with (
+            asyncio.timeout(HTTP_TIMEOUT),  # 初始请求、跳转和读取正文共用一个时限。
+            aiohttp.ClientSession(
+                headers={"Accept-Encoding": "identity"},  # 不请求压缩，允许当前请求显式覆盖。
+                cookie_jar=aiohttp.DummyCookieJar(),
+                auto_decompress=False,  # 读取原始文件头，兼容误标 gzip 的图片。
+                trust_env=False,  # 不读取环境变量指定的代理或认证信息。
+            ) as client,
+        ):
+            redirects = 0
+            while True:
+                secrets.update(request_secrets(url, headers))  # 跳转地址中的签名也需要脱敏。
+                async with client.request(
+                    method, url, headers=headers, json=body, allow_redirects=False,
+                ) as response:
+                    status_code = response.status
+                    location = response.headers.get("Location", "").strip()
+                    if status_code in HTTP_REDIRECT_STATUSES and location:
+                        if redirects >= HTTP_REDIRECT_LIMIT:
+                            raise UserError(f"HTTP 跳转超过 {HTTP_REDIRECT_LIMIT} 次。")
+                        target = response.url.join(URL(location))  # 支持相对路径及完整 CDN 地址。
+                        url = parse_url(str(target), "重定向地址", limit=None).with_fragment(None)
+                        same_origin = url.origin() == response.url.origin()
+                        if not same_origin and method == "POST" and status_code in (307, 308):
+                            raise UserError(f"HTTP {status_code}：跨站跳转需要重新提交 POST 正文。")
+                        if not same_origin:
+                            headers = {}  # 跨站请求不携带原接口的自定义头和鉴权信息。
+                        if method == "POST" and status_code in (301, 302, 303):
+                            method, body = "GET", None  # 按跳转语义获取目标资源，不重发 POST 正文。
+                            headers = {
+                                name: value for name, value in headers.items()
+                                if name.lower() not in ("content-type", "content-encoding")
+                            }
+                        redirects += 1
+                        continue
+
+                    success = 200 <= status_code < 300
+                    content, truncated = await read_http_body(response, success=success, response_limit=response_limit)
+                    if not success:
+                        status = f"HTTP {status_code} {response.reason or ''}".rstrip()
+                        text = decode_text(content, response.charset)
+                        if truncated:
+                            text += "\n…"
+                        raise UserError(f"{status}\n{text}" if text else status)
+                    part = read_api_response(response, content, media_kind=media_kind)
+                    if isinstance(part, ResponseMedia):
+                        filename = response_filename(redact(part.filename, secrets), part.mime_type)
+                        part = replace(part, filename=filename)  # 发送和预览只使用安全的本地文件名。
+                    return part
 
     # 只允许使用 AstrBot 已加载的聊天 Provider。
     async def _provider_id(self, options: Record, umo: str) -> str:
@@ -528,8 +565,8 @@ class CommandEngine:
             raise UserError("AstrBot 模型未返回文本。")
         return text.strip()
 
-    # 在 AstrBot 当前解释器运行源码，保留子进程报告的原始异常。
-    async def _python(self, source: str, param: str) -> str:
+    # 在 AstrBot 当前解释器运行源码，再按记录顺序下载脚本输出的媒体。
+    async def _python(self, source: str, param: str) -> ExecutionResult:
         if not sys.executable:
             raise UserError("当前 AstrBot 运行环境无法启动本地 Python。")
         site_packages = get_astrbot_site_packages_path()
@@ -537,7 +574,9 @@ class CommandEngine:
             "source": source,
             "param": param,
             "limit": OUTPUT_LIMIT,
-            "error_limit": (RUNNER_REPLY_LIMIT - 128) // 6,  # 预留 JSON 转义空间及协议字段长度。
+            "error_limit": RUNNER_ERROR_LIMIT,
+            "url_limit": HTTP_URL_LIMIT,  # 子进程只记录地址，下载交给共用 HTTP 客户端。
+            "media_limit": SCRIPT_MEDIA_LIMIT,
             "site_packages": site_packages if site_packages in sys.path else "",  # 只沿用 AstrBot 已启用的依赖目录。
         }).encode("utf-8")
         environment = {key: value for key, value in os.environ.items() if key.upper() in CHILD_ENV}
@@ -571,7 +610,43 @@ class CommandEngine:
             raise UserError(read_text(result.get("error"), "脚本异常", None, trim=False))  # 保留原有换行和缩进。
         if status != "ok":
             raise UserError(f"Python 子进程返回了未知的结果状态：{status!r}")
-        return read_text(result.get("text"), "脚本输出", OUTPUT_LIMIT, trim=False)
+        parts = result.get("parts")
+        if not isinstance(parts, list) or len(parts) > SCRIPT_MEDIA_LIMIT * 2 + 1:
+            raise UserError("Python 子进程返回了无效的输出列表。")
+        outputs: list[OutputPart] = []
+        text_size = media_count = 0
+        remaining = HTTP_RESPONSE_LIMIT  # 多个媒体与单次 HTTP 响应使用同一总字节上限。
+        for item in parts:
+            if not isinstance(item, list) or len(item) != 2:
+                raise UserError("Python 子进程返回了无效的输出项。")
+            kind, value = item
+            if kind == "text":
+                text = read_text(value, "脚本输出", OUTPUT_LIMIT - text_size, trim=False)
+                text_size += len(text)
+                if text.strip():
+                    outputs.append(text)
+            elif kind in ("image", "file") and media_count < SCRIPT_MEDIA_LIMIT:
+                media = await self._download_script_media(kind, value, remaining)
+                remaining -= len(media.data)
+                media_count += 1
+                outputs.append(media)
+            else:
+                raise UserError("Python 子进程返回了无效的媒体输出项。")
+        return ExecutionResult(tuple(outputs))
+
+    # 下载脚本给出的 HTTP(S) 地址，保留去除已知凭据后的请求错误。
+    async def _download_script_media(self, kind: str, address: Any, response_limit: int) -> ResponseMedia:
+        function_name = "bot_Print_image" if kind == "image" else "bot_Print_files"
+        secrets: set[str] = set()
+        try:
+            url = parse_url(address, f"{function_name} 的 URL")
+            part = await self._request("GET", url, {}, None, secrets, media_kind=kind, response_limit=response_limit)
+            if isinstance(part, ResponseMedia):
+                return part
+            raise UserError("下载响应中没有媒体内容。")
+        except Exception as error:
+            detail = str(error) if isinstance(error, UserError) else exception_text(error)
+            raise UserError(f"{function_name}：{limit_text(redact(detail, secrets), HTTP_ERROR_LIMIT)}") from None
 
     # 超时或卸载时回收正在执行的本地子进程。
     @staticmethod

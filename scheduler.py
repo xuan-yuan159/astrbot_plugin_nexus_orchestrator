@@ -5,7 +5,7 @@ from functools import partial
 from pathlib import Path
 import re
 from traceback import extract_tb
-from typing import Any, TypeVar
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -16,18 +16,17 @@ from astrbot.api import logger
 from astrbot.api.event import MessageChain
 from astrbot.api.star import Context
 
-from .engine import CommandEngine, ExecutionResult
+from .engine import CommandEngine, ExecutionResult, OutputPart, ResponseMedia, message_chain
 from .state import Record, StateStore, UserError, read_text
 
 TIMEZONE_NAME = "Asia/Shanghai"  # 定时任务统一按上海时区计算。
 MISFIRE_GRACE = 30  # 仅容忍在线事件循环短暂延迟。
-SEND_TIMEOUT = 15  # 文本和文件附件的发送等待时限。
+SEND_TIMEOUT = 15  # 单条文本的发送等待时限。
 CRON_LIMIT = 256  # 与任务表单的 Cron 输入长度一致。
 MONTH_NAMES = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")  # 月份缩写对应 1–12。
 WEEKDAY_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")  # 按常见 crontab 的星期顺序排列。
 CRON_NAME = re.compile(r"(?<![a-z0-9])[a-z]{3}(?![a-z0-9])")  # 只替换完整的英文月份或星期缩写。
 CRON_PART = re.compile(r"(?:(\*)|([0-9]+)(?:-([0-9]+))?)(?:/([0-9]+))?")  # 每个逗号分隔项可用通配符、数值、范围和步长。
-T = TypeVar("T")
 
 
 # 优先使用 IANA 时区，在未提供系统时区数据的环境使用当前上海偏移量。
@@ -84,17 +83,17 @@ def build_cron_trigger(expression: str, zone: tzinfo) -> BaseTrigger:
     return CronTrigger(day=month_day, day_of_week=weekdays, **timing)
 
 
-# 聊天和主动推送共用媒体发送路径，图片由适配器控制上传与发送时限。
-async def send_result(
-    result: ExecutionResult, send: Callable[[MessageChain], Awaitable[T]], *, source: str,
-) -> T:
-    media = result.media
+# 发送单条消息，由适配器控制媒体的上传与发送时限。
+async def _send_part(
+    part: OutputPart, send: Callable[[MessageChain], Awaitable[bool | None]], *, source: str,
+) -> None:
+    media = part if isinstance(part, ResponseMedia) else None
     is_image = media is not None and media.is_image
-    deadline = asyncio.timeout(None if is_image else SEND_TIMEOUT)  # 图片上传及后续消息请求各有适配器的超时与重试。
+    deadline = asyncio.timeout(SEND_TIMEOUT if media is None else None)  # 媒体上传及后续请求使用适配器的超时与重试。
     try:
-        with result.message_chain() as chain:
+        with message_chain(part) as chain:
             async with deadline:
-                return await send(chain)  # 适配器返回后才退出文件上下文，停用任务仍可取消发送。
+                found = await send(chain)  # 适配器返回后才清理临时文件，停用任务仍可取消发送。
     except Exception as error:
         detail = type(error).__name__
         for field in ("status", "status_code", "retcode", "errno"):
@@ -114,16 +113,20 @@ async def send_result(
         size = f"，{len(media.data)} 字节" if media is not None else ""
         logger.warning(f"自定义指令{source}{size}：{message}。{location}")
         raise UserError(message) from None
-
-
-# 用 AstrBot 的会话路由主动发送，单独报告找不到适配器的情况。
-async def send_to_session(context: Context, umo: str, result: ExecutionResult) -> None:
-    platform_id = umo.partition(":")[0]
-    found = await send_result(
-        result, partial(context.send_message, umo), source=f"主动推送[{platform_id}]",
-    )
-    if not found:
+    if found is False:  # Context.send_message 返回 False 表示没有找到目标适配器。
         raise UserError("未找到对应的平台实例，请检查完整会话标识。")
+
+
+# 按输出顺序拆开发送，兼容每条消息只能处理一个媒体组件的适配器。
+async def send_result(
+    result: ExecutionResult, send: Callable[[MessageChain], Awaitable[bool | None]], *,
+    source: str, can_send: Callable[[], bool] | None = None,
+) -> bool:
+    for part in result.parts:
+        if can_send is not None and not can_send():
+            return False  # 每条消息开始前检查配置变更，包括同一目标的后续消息。
+        await _send_part(part, send, source=source)
+    return True
 
 
 # 逐个提交同一份结果，汇总成功、失败和因任务变更而跳过的目标。
@@ -133,10 +136,14 @@ async def send_to_sessions(
     submitted = failed = 0
     first_error = ""
     for index, umo in enumerate(umos, 1):
-        if can_send is not None and not can_send():
-            break  # 每次发送前检查任务变更，避免继续向旧目标提交。
         try:
-            await send_to_session(context, umo, result)
+            platform_id = umo.partition(":")[0]
+            complete = await send_result(
+                result, partial(context.send_message, umo),
+                source=f"主动推送[{platform_id}]", can_send=can_send,
+            )
+            if not complete:
+                break  # 配置已变更，停止向当前目标及后续目标发送剩余结果。
         except UserError as error:
             failed += 1
             if not first_error:

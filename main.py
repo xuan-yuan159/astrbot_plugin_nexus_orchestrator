@@ -19,7 +19,7 @@ from astrbot.core.star.filter.regex import RegexFilter
 from astrbot.core.star.star import star_map
 from astrbot.core.star.star_handler import EventType, StarHandlerMetadata, star_handlers_registry
 
-from .engine import CommandEngine, ExecutionResult, limit_text, validate_api
+from .engine import CommandEngine, ExecutionResult, ResponseMedia, limit_text, validate_api
 from .scheduler import TIMEZONE_NAME, CronScheduler, send_result, send_to_sessions
 from .state import (
     OUTPUT_LIMIT, Record, StateStore, UserError, as_object, existing_record, read_bool, read_job_name,
@@ -214,18 +214,19 @@ class NexusOrchestrator(Star):
                 raise UserError("此指令仅 AstrBot 聊天管理员可用。")
             result = await self._run_active(self.engine.execute(command, param, event.unified_msg_origin))
             if result.empty:  # 图片或附件输出无需附带文本。
-                result = ExecutionResult(text="脚本未输出。")
+                result = ExecutionResult(parts=("脚本未输出。",))
         except asyncio.CancelledError:
             if self.ready:
                 raise
             return
         except UserError as error:
             # 超长调用栈优先保留末尾的异常类型和消息，避免整条回复过长。
-            result = ExecutionResult(text=limit_text(str(error), OUTPUT_LIMIT, keep_tail=command["mode"] == "python"))
+            diagnostic = limit_text(str(error), OUTPUT_LIMIT, keep_tail=command["mode"] == "python")
+            result = ExecutionResult(parts=(diagnostic,))
             event.trace.record("nexus_command_error", kind="plugin_handler", status="error")  # 回复了错误也属于执行失败。
         except Exception as error:
             logger.warning(f"自定义指令聊天执行失败（{type(error).__name__}）")
-            result = ExecutionResult(text="指令执行失败，请联系管理员。")
+            result = ExecutionResult(parts=("指令执行失败，请联系管理员。",))
             event.trace.record("nexus_command_error", kind="plugin_handler", status="error", error_type=type(error).__name__)
 
         if not self.ready:
@@ -236,10 +237,10 @@ class NexusOrchestrator(Star):
             await self._run_active(send_result(result, event.send, source=source))
         except UserError as error:
             event.trace.record("nexus_send_error", kind="response", status="error", message=str(error))
-            if result.media is not None and self.ready:
+            if self.ready and any(isinstance(part, ResponseMedia) for part in result.parts):
                 try:
-                    diagnostic = ExecutionResult(text=str(error))  # 图片发不出时尝试在同一会话反馈错误。
-                    await self._run_active(send_result(diagnostic, event.send, source=source))
+                    fallback = ExecutionResult(parts=(str(error),))  # 媒体发不出时尝试在同一会话反馈错误。
+                    await self._run_active(send_result(fallback, event.send, source=source))
                 except UserError:
                     pass  # 共用发送入口已记录异常，避免反复发送错误提示。
 
@@ -379,21 +380,24 @@ class NexusOrchestrator(Star):
         self.scheduler.sync()  # 取消已经开始等待的关联任务。
         return {"enabled": enabled}
 
-    # 试运行返回文本、媒体字节或原始异常，供管理页直接显示。
+    # 试运行按输出顺序返回文本和媒体字节，失败时保留原始异常。
     async def _preview(self, form: Record) -> Record:
         command = existing_record(self.store.snapshot()["commands"], form.get("id"), "指令")
         umo = read_umo(form.get("umo", ""), optional=True)
         try:
             result = await self._run_active(self.engine.execute(command, form.get("param", ""), umo))
         except UserError as error:
-            return {"text": str(error), "empty": False, "failed": True}  # 保留诊断文本的缩进和换行。
-        data = {"text": result.text, "empty": result.empty, "failed": False}
-        if media := result.media:
-            data["media"] = {
-                "filename": media.filename, "mime_type": media.mime_type, "is_image": media.is_image,
-                "data": b64encode(media.data).decode("ascii"),  # 桥接层只传 JSON，不暴露原接口地址或本地路径。
-            }
-        return data
+            return {"parts": [{"text": str(error)}], "empty": False, "failed": True}  # 保留诊断文本的缩进和换行。
+        parts: list[Record] = []
+        for part in result.parts:
+            if isinstance(part, str):
+                parts.append({"text": part})
+            else:
+                parts.append({"media": {
+                    "filename": part.filename, "mime_type": part.mime_type, "is_image": part.is_image,
+                    "data": b64encode(part.data).decode("ascii"),  # 桥接层只传 JSON，不暴露接口地址或本地路径。
+                }})
+        return {"parts": parts, "empty": result.empty, "failed": False}
 
     # 保存任务名称、目标会话和 Cron，编辑时保留执行记录。
     async def _save_job(self, form: Record) -> Record:
@@ -459,6 +463,6 @@ class NexusOrchestrator(Star):
             if result.empty:
                 raise UserError("指令没有可发送的输出。")
         else:
-            result = ExecutionResult(text="AstrBot 自定义指令插件推送测试。")
+            result = ExecutionResult(parts=("AstrBot 自定义指令插件推送测试。",))
         status, message = await self._run_active(send_to_sessions(self.context, umos, result))
         return {"delivery_status": status, "message": message}  # 区分投递结果和 Dashboard 接口状态。

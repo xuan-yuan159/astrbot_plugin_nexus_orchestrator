@@ -138,8 +138,9 @@
 
         <fieldset id="python-fields" class="mode-fields" hidden disabled>
           <legend class="sr-only">本地 Python 配置</legend>
-          <label>Python 源码<textarea name="source" rows="8" maxlength="32768" placeholder='bot_Print("哇哦" + param)' spellcheck="false" required></textarea></label>
-          <p class="hint">使用 AstrBot 自带的 Python 和已有依赖。<code>param</code> 是指令后的文本，<code>bot_Print(text)</code> 收集回复。源码以 AstrBot 的系统账号运行。</p>
+          <label>Python 源码<textarea name="source" rows="8" maxlength="32768" placeholder='bot_Print_Text("哇哦" + param)' spellcheck="false" required></textarea></label>
+          <!-- 参数和三个输出函数均以字符串为输入。 -->
+          <p class="hint"><code>param</code> 是指令后的文本。<code>bot_Print_Text(text)</code> 回复文本，<code>bot_Print_image(url)</code> 发送图片，<code>bot_Print_files(url)</code> 发送附件。媒体使用 HTTP(S) 地址，附件需平台支持。</p>
         </fieldset>
       </div>
       <p class="dialog-status" data-status role="status" aria-live="polite" hidden></p>
@@ -156,7 +157,7 @@
           <legend class="sr-only">模型会话</legend>
           <label>模型所属会话<input name="umo" maxlength="512" placeholder="填写完整会话标识" required></label>
         </fieldset>
-        <!-- 试运行结果可以是纯文本、图片或可下载的附件。 -->
+        <!-- 按脚本调用顺序显示文本、图片和可下载的附件。 -->
         <div id="preview-result" class="preview-result" aria-live="polite" hidden></div>
       </div>
       <p class="dialog-status" data-status role="status" aria-live="polite" hidden></p>

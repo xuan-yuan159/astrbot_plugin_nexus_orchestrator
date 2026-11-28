@@ -28,7 +28,7 @@ let editingCommand = null;
 let editingJob = null;
 let pendingRemoval = null;
 let stateRequest = 0; // 保留最后一次请求对应的管理页状态。
-let previewObjectUrl = ""; // 仅在当前试运行结果可见时保留媒体引用。
+const previewObjectUrls = []; // 仅在试运行窗口中保留当前结果的媒体引用。
 
 /** 从 Dashboard bridge 的返回形态中读取业务数据。 */
 function unwrap(value) {
@@ -301,41 +301,47 @@ function resetPreviewResult() {
   const result = document.querySelector("#preview-result");
   result.hidden = true;
   result.replaceChildren();
-  if (previewObjectUrl) {
-    URL.revokeObjectURL(previewObjectUrl); // 关闭或重新试运行后释放媒体占用的内存。
-    previewObjectUrl = "";
-  }
+  for (const url of previewObjectUrls) URL.revokeObjectURL(url); // 关闭或重新运行时释放全部媒体。
+  previewObjectUrls.length = 0;
 }
 
-/** 显示接口实际返回的内容，文本和文件名均按纯文本写入页面。 */
+/** 还原单项媒体，为图片添加预览，给文件提供下载链接。 */
+function appendPreviewMedia(result, media) {
+  const decoded = atob(media.data);
+  const bytes = new Uint8Array(decoded.length);
+  for (let index = 0; index < decoded.length; index += 1) {
+    bytes[index] = decoded.charCodeAt(index); // 从桥接层的 Base64 还原原始文件字节。
+  }
+  const type = media.is_image ? media.mime_type : "application/octet-stream";
+  const url = URL.createObjectURL(new Blob([bytes], { type }));
+  previewObjectUrls.push(url); // 记录这项媒体的链接，供关闭试运行窗口时清理。
+  if (media.is_image) {
+    const image = document.createElement("img");
+    image.alt = media.filename;
+    image.addEventListener("error", () => { image.hidden = true; }, { once: true }); // 无法预览时保留下载入口。
+    image.src = url;
+    result.append(image);
+  }
+  const download = document.createElement("a");
+  download.download = media.filename;
+  download.href = url;
+  download.textContent = `下载 ${media.filename}`;
+  result.append(download);
+}
+
+/** 按执行顺序显示所有输出，原始错误作为纯文本呈现。 */
 function renderPreviewResult(response, tone) {
   const result = document.querySelector("#preview-result");
-  const media = response.media;
-  if (media) {
-    const decoded = atob(media.data);
-    const bytes = new Uint8Array(decoded.length);
-    for (let index = 0; index < decoded.length; index += 1) {
-      bytes[index] = decoded.charCodeAt(index); // 从桥接层的 Base64 还原原始文件字节。
+  const parts = response.empty ? [{ text: "脚本未输出。" }] : response.parts;
+  for (const part of parts) {
+    if (part.media) {
+      appendPreviewMedia(result, part.media);
+      continue;
     }
-    const type = media.is_image ? media.mime_type : "application/octet-stream";
-    previewObjectUrl = URL.createObjectURL(new Blob([bytes], { type }));
-    if (media.is_image) {
-      const image = document.createElement("img");
-      image.alt = media.filename;
-      image.addEventListener("error", () => { image.hidden = true; }, { once: true }); // 浏览器无法预览时保留下载入口。
-      image.src = previewObjectUrl;
-      result.append(image);
-    }
-    const download = document.createElement("a");
-    download.download = media.filename;
-    download.href = previewObjectUrl;
-    download.textContent = `下载 ${media.filename}`;
-    result.append(download);
-  } else {
     const output = document.createElement("pre");
     output.className = "result";
     output.dataset.tone = tone;
-    output.textContent = response.empty ? "脚本未输出。" : response.text; // 保留原始错误的换行和缩进。
+    output.textContent = part.text; // 保留原始错误的换行和缩进。
     result.append(output);
   }
   result.hidden = false;
