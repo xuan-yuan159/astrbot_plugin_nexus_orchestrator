@@ -1,0 +1,8 @@
+{
+  "views": {
+    "manager": {
+      "title": "自定义指令管理",
+      "description": "管理聊天触发词、API、本地 Python 和每日推送任务。"
+    }
+  }
+}

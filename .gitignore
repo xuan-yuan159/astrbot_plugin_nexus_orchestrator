@@ -1,0 +1,15 @@
+# 本地运行数据和环境变量配置
+/data/
+/state.json
+/.state-*
+.env
+.env.*
+*.log
+
+# Python 缓存、虚拟环境和本地打包产物
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.zip

@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>自定义指令管理</title>
+  <link rel="stylesheet" href="./style.css">
+  <!-- 普通延迟脚本适用于 AstrBot 的受限 iframe，解析完成后访问 bridge。 -->
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <!-- 工具栏复用本地线性图标。 -->
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="icon-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M5.6 7a7 7 0 0 1 11.6-2L20 8M4 16l2.8 3a7 7 0 0 0 11.6-2"/></symbol>
+  </svg>
+
+  <main class="workspace">
+    <header class="page-header">
+      <h1>自定义指令管理</h1>
+      <button id="refresh" type="button" title="刷新列表">
+        <svg class="icon" aria-hidden="true"><use href="#icon-refresh"/></svg>刷新
+      </button>
+    </header>
+
+    <nav class="tabs" aria-label="管理视图" role="tablist">
+      <button id="commands-tab" type="button" role="tab" aria-selected="true" aria-controls="commands-panel">指令</button>
+      <button id="jobs-tab" type="button" role="tab" aria-selected="false" aria-controls="jobs-panel" tabindex="-1">定时推送</button>
+    </nav>
+    <p id="notice" class="notice" role="status" aria-live="polite">正在读取配置…</p>
+
+    <section id="commands-panel" role="tabpanel" aria-labelledby="commands-tab" hidden>
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <label class="sr-only" for="command-search">筛选触发词</label>
+          <input id="command-search" type="search" placeholder="筛选触发词">
+          <span id="command-count" class="muted"></span>
+        </div>
+        <button id="new-command" class="primary" type="button">
+          <svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg>新建指令
+        </button>
+      </div>
+      <div class="table-wrap">
+        <table aria-label="自定义指令">
+          <thead><tr><th scope="col">触发词</th><th scope="col">模式</th><th scope="col">参数</th><th scope="col">权限</th><th scope="col">启用</th><th scope="col" class="actions-cell">操作</th></tr></thead>
+          <tbody id="command-rows"></tbody>
+        </table>
+      </div>
+      <p id="commands-empty" class="empty" hidden></p>
+    </section>
+
+    <section id="jobs-panel" role="tabpanel" aria-labelledby="jobs-tab" hidden>
+      <div class="toolbar">
+        <span id="job-timezone" class="muted">时区 Asia/Shanghai</span>
+        <button id="new-job" class="primary" type="button">
+          <svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg>新建任务
+        </button>
+      </div>
+      <div class="table-wrap">
+        <table aria-label="定时推送任务">
+          <thead><tr><th scope="col">任务名称</th><th scope="col">指令</th><th scope="col">目标会话</th><th scope="col">触发周期</th><th scope="col">启用</th><th scope="col">下次运行</th><th scope="col">最近结果</th><th scope="col" class="actions-cell">操作</th></tr></thead>
+          <tbody id="job-rows"></tbody>
+        </table>
+      </div>
+      <p id="jobs-empty" class="empty" hidden></p>
+    </section>
+  </main>
+
+  <!-- 指令表单按模式启用对应字段。 -->
+  <dialog id="command-dialog" aria-labelledby="command-title">
+    <form id="command-form">
+      <header class="dialog-header"><h2 id="command-title">新建指令</h2></header>
+      <div class="dialog-body">
+        <div class="fields">
+          <label>触发词<input name="trigger" placeholder="天气 或 !天气" maxlength="32" required autofocus></label>
+          <label>聊天权限
+            <select name="access"><option value="admin">仅 AstrBot 聊天管理员</option><option value="everyone">允许所有聊天用户</option></select>
+          </label>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" name="enabled" checked>启用指令</label>
+          <label><input type="checkbox" name="param_required">参数必填</label>
+        </div>
+
+        <fieldset class="mode-select">
+          <legend>执行模式</legend>
+          <div class="segments">
+            <label><input type="radio" name="mode" value="api" checked><span>HTTP API</span></label>
+            <label><input type="radio" name="mode" value="python"><span>本地 Python</span></label>
+          </div>
+        </fieldset>
+
+        <fieldset id="api-fields" class="mode-fields">
+          <legend class="sr-only">HTTP API 配置</legend>
+          <div class="fields address-fields">
+            <label>请求方法<select name="method"><option value="GET">GET</option><option value="POST">POST JSON</option></select></label>
+            <!-- 地址可直接包含查询参数，附加查询参数可留空。 -->
+            <label>接口地址<input type="url" name="url" placeholder="https://api.example.com/v1/weather?format=text" maxlength="2048" required></label>
+          </div>
+          <div class="fields request-fields">
+            <div>
+              <!-- 新建或编辑时，整组附加查询参数可保留一个占位。 -->
+              <label>附加查询参数（JSON 对象）
+                <textarea name="query" rows="3" placeholder='{"key":"YOUR_API_KEY","dates":"{param}","page_size":10}' aria-describedby="query-param-hint" spellcheck="false"></textarea>
+              </label>
+              <p id="query-param-hint" class="hint">可用 <code>{param}</code> 代入指令参数，最多一个。</p>
+            </div>
+            <label>请求头（JSON 对象）<textarea name="headers" rows="3" placeholder='{"Authorization":"Bearer YOUR_TOKEN"}' spellcheck="false"></textarea></label>
+          </div>
+          <fieldset id="body-fields" hidden disabled>
+            <legend class="sr-only">POST 配置</legend>
+            <label>JSON 请求体<textarea name="body" rows="3" placeholder='{"city":"{param}"}' spellcheck="false"></textarea></label>
+          </fieldset>
+
+          <!-- 兼容已有的环境变量鉴权配置，空选项不会拦住保存。 -->
+          <details id="auth-options">
+            <summary>环境变量鉴权（可选）</summary>
+            <label>鉴权位置
+              <select name="auth_location"><option value="none">无</option><option value="header">请求头</option><option value="query">查询参数</option></select>
+            </label>
+            <fieldset id="auth-fields" class="fields" hidden disabled>
+              <legend class="sr-only">密钥引用</legend>
+              <label>鉴权字段名<input name="auth_name" placeholder="Authorization" maxlength="128"></label>
+              <label>密钥环境变量名<input name="auth_env" placeholder="CC_WEATHER_TOKEN" maxlength="128"></label>
+              <label>鉴权值前缀<input name="auth_prefix" placeholder="Bearer 加一个空格" maxlength="64"></label>
+            </fieldset>
+          </details>
+
+          <div class="fields">
+            <!-- 图片和附件按实际响应类型输出，此选项只用于文本。 -->
+            <label>文本响应提取
+              <select name="response"><option value="text">原始文本</option><option value="json">整份 JSON</option><option value="field">指定 JSON 字段</option></select>
+            </label>
+            <fieldset id="response-field" hidden disabled>
+              <legend class="sr-only">JSON 响应字段</legend>
+              <label>字段路径<input name="field" placeholder="data.summary" maxlength="256" required></label>
+            </fieldset>
+          </div>
+
+          <label class="check"><input type="checkbox" name="llm_enabled">使用 AstrBot 模型总结</label>
+          <fieldset id="llm-fields" hidden disabled>
+            <legend class="sr-only">模型配置</legend>
+            <label>聊天模型<select name="provider_id"></select></label>
+            <p class="hint">图片总结需要支持视觉的模型。</p>
+            <label>自定义提示词<textarea name="prompt" rows="3" maxlength="4000" placeholder="用两句话总结天气和出行建议"></textarea></label>
+          </fieldset>
+        </fieldset>
+
+        <fieldset id="python-fields" class="mode-fields" hidden disabled>
+          <legend class="sr-only">本地 Python 配置</legend>
+          <label>Python 源码<textarea name="source" rows="8" maxlength="32768" placeholder='bot_Print("哇哦" + param)' spellcheck="false" required></textarea></label>
+          <p class="hint">使用 AstrBot 自带的 Python 和已有依赖。<code>param</code> 是指令后的文本，<code>bot_Print(text)</code> 收集回复。源码以 AstrBot 的系统账号运行。</p>
+        </fieldset>
+      </div>
+      <p class="dialog-status" data-status role="status" aria-live="polite" hidden></p>
+      <footer class="dialog-footer"><button type="button" data-close>取消</button><button type="submit" class="primary">保存指令</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="preview-dialog" aria-labelledby="preview-title">
+    <form id="preview-form">
+      <header class="dialog-header"><h2 id="preview-title">试运行</h2></header>
+      <div class="dialog-body">
+        <label>参数<input name="param" maxlength="512" autofocus></label>
+        <fieldset id="preview-umo" hidden disabled>
+          <legend class="sr-only">模型会话</legend>
+          <label>模型所属会话<input name="umo" maxlength="512" placeholder="填写完整会话标识" required></label>
+        </fieldset>
+        <!-- 试运行结果可以是纯文本、图片或可下载的附件。 -->
+        <div id="preview-result" class="preview-result" aria-live="polite" hidden></div>
+      </div>
+      <p class="dialog-status" data-status role="status" aria-live="polite" hidden></p>
+      <footer class="dialog-footer"><button type="button" data-close>关闭</button><button type="submit" class="primary">运行</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="job-dialog" aria-labelledby="job-title">
+    <form id="job-form">
+      <header class="dialog-header"><h2 id="job-title">新建任务</h2></header>
+      <div class="dialog-body">
+        <!-- 任务名称可以留空，保存时由后端填入默认名称。 -->
+        <label>任务名称<input name="name" maxlength="64" placeholder="自定义任务"></label>
+        <div class="fields job-fields">
+          <label>关联指令<select name="command_id" required autofocus></select></label>
+          <div>
+            <!-- 新建和编辑共用五段式 Cron 输入框，保存时由调度器校验。 -->
+            <label>触发周期<input type="text" name="cron" maxlength="256" placeholder="0 10 * * *" aria-describedby="cron-hint" spellcheck="false" required></label>
+            <p id="cron-hint" class="hint">仅支持Cron表达式，如：<code>0 10 * * *</code> 表示每天十点</p>
+          </div>
+        </div>
+        <label>预设参数<input name="param" maxlength="512"></label>
+        <div class="job-target-fields">
+          <!-- 每行独立填写一个目标，编辑时回显所有已保存的会话。 -->
+          <label>目标会话<textarea name="umos" rows="4" placeholder="test-qq:GroupMessage:123456789" aria-describedby="job-target-hint" spellcheck="false" required></textarea></label>
+          <p id="job-target-hint" class="hint">每行填写一个完整会话标识（UMO）。</p>
+          <button id="send-test" type="button">发送测试消息</button>
+        </div>
+        <label class="check"><input type="checkbox" name="enabled">启用任务</label>
+      </div>
+      <p class="dialog-status" data-status role="status" aria-live="polite" hidden></p>
+      <footer class="dialog-footer"><button type="button" data-close>取消</button><button type="submit" class="primary">保存任务</button></footer>
+    </form>
+  </dialog>
+
+  <dialog id="delete-dialog" aria-labelledby="delete-title">
+    <form id="delete-form">
+      <header class="dialog-header"><h2 id="delete-title">删除</h2></header>
+      <div class="dialog-body"><p id="delete-description"></p></div>
+      <p class="dialog-status" data-status role="status" aria-live="polite" hidden></p>
+      <footer class="dialog-footer"><button type="button" data-close autofocus>取消</button><button type="submit" class="danger">删除</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>
