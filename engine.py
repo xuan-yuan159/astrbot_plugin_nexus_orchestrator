@@ -11,6 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import quote, quote_plus
+import zlib
 
 import aiohttp
 from astrbot.api import logger
@@ -26,6 +27,7 @@ from .state import OUTPUT_LIMIT, Record, UserError, as_object, read_bool, read_p
 HTTP_TIMEOUT = 10  # 外部 HTTP 请求的总时限，包含读取响应体。
 HTTP_RESPONSE_LIMIT = 16 * 1024 * 1024  # 成功响应的字节上限，为图片和附件保留空间。
 HTTP_ERROR_LIMIT = 256 * 1024  # 读取和展示原始 HTTP 诊断的上限。
+HTTP_READ_CHUNK = 32 * 1024  # 按块读取原始响应，限制单次读取量。
 MODEL_TIMEOUT = 30  # 单次模型生成的时限。
 MODEL_INPUT_LIMIT = 6000  # 送给模型的 API 响应字符上限。
 SCRIPT_TIMEOUT = 120  # 本地 Python 的固定兜底时限，管理页无需配置。
@@ -182,7 +184,7 @@ def validate_auth(value: Any) -> Record:
     return {"location": location, "name": name, "env": reference, "prefix": prefix}
 
 
-# 保存 API 配置时检查基本格式和附加查询参数的占位次数。
+# 保存 API 配置时检查基本格式，响应设置只保留可选的模型总结。
 def validate_api(value: Any) -> Record:
     form = as_object(value)
     method = form.get("method", "GET")
@@ -207,35 +209,16 @@ def validate_api(value: Any) -> Record:
         raise UserError("鉴权字段与接口地址或表单中的查询参数重名。")
     if auth["location"] == "header" and auth["name"].lower() in {name.lower() for name in headers}:
         raise UserError("鉴权字段与已有请求头重名。")
-    response = form.get("response", "text")
-    if response not in ("text", "json", "field"):
-        raise UserError("请选择文本、JSON 或指定字段作为输出。")
-    field = read_text(form.get("field", ""), "响应字段路径", 256) if response == "field" else ""
-    if response == "field" and not field:
-        raise UserError("请填写响应字段路径，例如 data.summary。")
     llm = as_object(form.get("llm", {}))
     return {
         "method": method, "url": str(url), "query": query, "headers": headers, "body": body,
-        "auth": auth, "response": response, "field": field,
+        "auth": auth,
         "llm": {
             "enabled": read_bool(llm.get("enabled", False), "模型开关"),
             "provider_id": read_text(llm.get("provider_id", ""), "模型 ID", 512),
             "prompt": read_text(llm.get("prompt", ""), "自定义提示词", 4000),
         },
     }
-
-
-# 按配置提取成功响应，保留解析和取字段时的原始异常。
-def extract_result(text: str, options: Record) -> str:
-    if options["response"] == "text":
-        return text
-    data = json.loads(text)
-    if options["response"] == "field":
-        for key in options["field"].split("."):
-            data = data[key]
-        if isinstance(data, str):
-            return data
-    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 # 保留底层异常的类型和原消息，消息为空时也能看到具体类型。
@@ -305,6 +288,65 @@ def decode_text(data: bytes | bytearray, charset: str | None) -> str:
         return data.decode("utf-8-sig", errors="replace")
 
 
+# 按需解压响应，兼容被误标为 gzip 的原始图片，并限制解压后的体积。
+async def read_http_body(response: aiohttp.ClientResponse, *, success: bool) -> tuple[bytes, bool]:
+    try:
+        chunk = await response.content.readexactly(32)  # 收齐文件头，避免网络分块影响图片识别。
+    except asyncio.IncompleteReadError as error:
+        chunk = error.partial
+    if not chunk:
+        return b"", False
+
+    encoding = response.headers.get("Content-Encoding", "").strip().lower()
+    if success and encoding in ("gzip", "x-gzip") and not chunk.startswith(b"\x1f\x8b"):
+        mime_type = response.content_type.lower()
+        if (
+            (mime_type.startswith("image/") or mime_type in GENERIC_MIME_TYPES)
+            and detect_image_mime_type(chunk, default_mime_type=None)
+        ):
+            encoding = ""  # 文件头确认是原始图片，忽略上游误加的压缩标记。
+
+    is_gzip = encoding in ("gzip", "x-gzip")
+    decoder = None
+    if is_gzip:
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        # 沿用 aiohttp 对带 zlib 头和无头 deflate 响应的兼容方式。
+        wbits = zlib.MAX_WBITS if (chunk[0] & 0x0F) == 8 else -zlib.MAX_WBITS
+        decoder = zlib.decompressobj(wbits)
+    elif encoding not in ("", "identity"):
+        raise aiohttp.ClientPayloadError(f"Unsupported Content-Encoding: {encoding}")
+
+    limit = HTTP_RESPONSE_LIMIT if success else HTTP_ERROR_LIMIT  # 错误正文单独限长。
+    content = bytearray()
+    while chunk:
+        if decoder is not None and decoder.eof:
+            if not is_gzip:
+                raise aiohttp.ClientPayloadError("Unexpected data after deflate response body")
+            chunk = chunk.lstrip(b"\x00")  # 兼容 gzip 成员之间及流末尾的零填充。
+            if not chunk:
+                chunk = await response.content.read(HTTP_READ_CHUNK)
+                continue
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)  # 同一响应可以串接多个 gzip 成员。
+        remaining = limit - len(content)
+        # 最多解压到上限再多一个字节，用于区分正好达到上限和超限。
+        data = decoder.decompress(chunk, remaining + 1) if decoder is not None else chunk
+        if len(data) > remaining:
+            if success:
+                raise UserError(f"API 响应超过 {HTTP_RESPONSE_LIMIT // (1024 * 1024)} MiB。")
+            content.extend(data[:remaining])  # 超长错误正文保留已读取部分。
+            return bytes(content), True
+        content.extend(data)
+        if decoder is not None and decoder.unused_data:
+            chunk = decoder.unused_data  # 将压缩流结束后的剩余数据留给下一轮判断。
+        else:
+            chunk = await response.content.read(HTTP_READ_CHUNK)
+
+    if decoder is not None and not decoder.eof:
+        raise aiohttp.ClientPayloadError(f"Incomplete {encoding} response body")
+    return bytes(content), False
+
+
 # 根据响应类型和文件信息选择文本、图片或附件，保留二进制原始字节。
 def read_api_response(response: aiohttp.ClientResponse, data: bytes) -> ExecutionResult:
     if not data:
@@ -330,7 +372,7 @@ def read_api_response(response: aiohttp.ClientResponse, data: bytes) -> Executio
             except UnicodeError:
                 pass
             else:
-                if not BINARY_CONTROL_CHARS.search(text):  # 未声明类型的纯文本也能继续按原配置提取。
+                if not BINARY_CONTROL_CHARS.search(text):  # 未声明类型的 UTF-8 文本可直接回复。
                     return ExecutionResult(text=text)
     return ExecutionResult(media=ResponseMedia(data, mime_type, filename))
 
@@ -400,7 +442,7 @@ class CommandEngine:
                     return ExecutionResult(media=media)  # 任意二进制可作为附件，模型仅接收文本和图片。
                 text = "请查看 API 返回的图片。"
             else:
-                text = redact(extract_result(result.text, options), secrets)
+                text = redact(result.text, secrets)  # 文本和 JSON 均保留原响应正文，只遮蔽已识别的密钥。
                 if not text.strip():
                     raise UserError("API 未返回可显示的内容。")
                 if not provider_id:
@@ -418,31 +460,23 @@ class CommandEngine:
             detail = str(error) if isinstance(error, UserError) else exception_text(error)
             raise UserError(limit_text(redact(detail, secrets), HTTP_ERROR_LIMIT)) from None
 
-    # 以字节读取 HTTP 响应，非成功状态保留状态行和接口原始错误正文。
+    # 单次请求读取原始字节，非成功状态保留状态行和接口原始错误正文。
     async def _request(
         self, method: str, url: URL, headers: dict[str, str], body: Any,
     ) -> ExecutionResult:
+        if not any(name.lower() == "accept-encoding" for name in headers):
+            headers = {**headers, "Accept-Encoding": "identity"}  # 默认不请求压缩，保留显式配置的请求头。
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=HTTP_TIMEOUT),
             cookie_jar=aiohttp.DummyCookieJar(),
+            auto_decompress=False,  # 先读取原始文件头，再根据实际内容决定是否解压。
             trust_env=False,  # 不使用环境变量指定的代理或认证信息。
         ) as client:
             async with client.request(
                 method, url, headers=headers, json=body, allow_redirects=False,
             ) as response:
                 success = 200 <= response.status < 300
-                limit = HTTP_RESPONSE_LIMIT if success else HTTP_ERROR_LIMIT  # 错误正文单独限长。
-                content = bytearray()
-                truncated = False
-                async for chunk in response.content.iter_chunked(32 * 1024):
-                    remaining = limit - len(content)
-                    if len(chunk) > remaining:
-                        if success:
-                            raise UserError(f"API 响应超过 {HTTP_RESPONSE_LIMIT // (1024 * 1024)} MiB。")
-                        content.extend(chunk[:remaining])  # 超长错误正文保留已读取部分。
-                        truncated = True
-                        break
-                    content.extend(chunk)
+                content, truncated = await read_http_body(response, success=success)
                 if not success:
                     status = f"HTTP {response.status}"
                     if response.reason:
@@ -451,7 +485,7 @@ class CommandEngine:
                     if truncated:
                         text += "\n…"
                     raise UserError(f"{status}\n{text}" if text else status)
-                return read_api_response(response, bytes(content))
+                return read_api_response(response, content)
 
     # 只允许使用 AstrBot 已加载的聊天 Provider。
     async def _provider_id(self, options: Record, umo: str) -> str:

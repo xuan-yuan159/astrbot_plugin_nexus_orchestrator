@@ -126,17 +126,7 @@
             </fieldset>
           </details>
 
-          <div class="fields">
-            <!-- 图片和附件按实际响应类型输出，此选项只用于文本。 -->
-            <label>文本响应提取
-              <select name="response"><option value="text">原始文本</option><option value="json">整份 JSON</option><option value="field">指定 JSON 字段</option></select>
-            </label>
-            <fieldset id="response-field" hidden disabled>
-              <legend class="sr-only">JSON 响应字段</legend>
-              <label>字段路径<input name="field" placeholder="data.summary" maxlength="256" required></label>
-            </fieldset>
-          </div>
-
+          <!-- 关闭总结时，插件按响应类型直接返回文本、图片或附件。 -->
           <label class="check"><input type="checkbox" name="llm_enabled">使用 AstrBot 模型总结</label>
           <fieldset id="llm-fields" hidden disabled>
             <legend class="sr-only">模型配置</legend>

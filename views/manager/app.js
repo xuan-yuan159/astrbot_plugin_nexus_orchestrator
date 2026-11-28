@@ -235,11 +235,6 @@ function syncAuthFields(form) {
   setDisabled(document.querySelector("#auth-fields"), form.elements.auth_location.value === "none");
 }
 
-/** 根据文本提取选项显示 JSON 字段路径输入框。 */
-function syncResponseFields(form) {
-  setDisabled(document.querySelector("#response-field"), form.elements.response.value !== "field");
-}
-
 /** 根据模型开关显示模型选择和提示词。 */
 function syncLlmFields(form) {
   setDisabled(document.querySelector("#llm-fields"), !form.elements.llm_enabled.checked);
@@ -252,7 +247,7 @@ function syncCommandMode(form) {
   setDisabled(document.querySelector("#python-fields"), mode !== "python");
 }
 
-/** 准备指令表单，回显已保存的可选环境变量鉴权。 */
+/** 准备指令表单，回显请求参数、可选鉴权和模型总结设置。 */
 function openCommandDialog(command = null) {
   editingCommand = command;
   const form = document.querySelector("#command-form");
@@ -275,8 +270,6 @@ function openCommandDialog(command = null) {
   form.elements.auth_prefix.value = api.auth?.prefix || "";
   const authOptions = document.querySelector("#auth-options");
   if (authOptions) authOptions.open = form.elements.auth_location.value !== "none"; // 仅编辑已有环境变量鉴权时展开。
-  form.elements.response.value = api.response || "text";
-  form.elements.field.value = api.field || "";
   form.elements.llm_enabled.checked = api.llm?.enabled || false;
   renderProviders(form.elements.provider_id, api.llm?.provider_id || "");
   form.elements.prompt.value = api.llm?.prompt || "";
@@ -285,7 +278,6 @@ function openCommandDialog(command = null) {
   syncCommandMode(form);
   syncMethodFields(form);
   syncAuthFields(form);
-  syncResponseFields(form);
   syncLlmFields(form);
   dialogs.command.showModal();
 }
@@ -383,7 +375,7 @@ function openRemovalDialog(kind, record) {
   dialogs.remove.showModal();
 }
 
-/** 保存 API 或 Python 指令表单。 */
+/** 保存指令表单，API 响应只保存可选的模型总结设置。 */
 async function submitCommand(event) {
   event.preventDefault();
   const form = event.currentTarget;
@@ -409,8 +401,6 @@ async function submitCommand(event) {
           env: form.elements.auth_env.value,
           prefix: form.elements.auth_prefix.value,
         },
-        response: form.elements.response.value,
-        field: form.elements.field.value,
         llm: {
           enabled: form.elements.llm_enabled.checked,
           provider_id: form.elements.provider_id.value,
@@ -580,7 +570,6 @@ function bindEvents() {
     if (event.target.name === "mode") syncCommandMode(form);
     if (event.target.name === "method") syncMethodFields(form);
     if (event.target.name === "auth_location") syncAuthFields(form);
-    if (event.target.name === "response") syncResponseFields(form);
     if (event.target.name === "llm_enabled") syncLlmFields(form);
   });
   document.querySelectorAll("[data-close]").forEach((button) => button.addEventListener("click", () => button.closest("dialog").close()));
